@@ -361,7 +361,8 @@
     readOnly: false,
     readOnlyNoticeDismissed: false,
     syncErrorNotice: false,
-    fbSynced: false
+    fbSynced: false,
+    shopMemberId: null
   };
   state.addMember.colorId = pickDefaultColor(null);
 
@@ -407,6 +408,289 @@
    * 月平均は「メンバーが記録を開始した月から、直近の完了した月」のみを
    * 対象にする（当月は除く／記録0の月も分母に含める）
    * ========================================================= */
+
+  /* =========================================================
+   * 育成（軽い版）：XP・レベル・称号
+   * ---------------------------------------------------------
+   * XPは保存しない。すべて gymLogs から毎回逆算するので、
+   * 過去の記録にもそのまま反映され、データ移行は不要。
+   *   - ジム1回 = 10 XP
+   *   - 月目標を達成した月 1つにつき +30 XP
+   *     （過去の完了月＋今月すでに達成している場合を含む）
+   * レベル：Lvが上がるごとに必要XPが少しずつ増える方式。
+   *   Lv2=50, Lv3=110, Lv4=180, Lv5=260, Lv6=350, Lv7=450...
+   *   （次のレベルまでに必要なXP = 50 + (現在Lv-1)*10）
+   * ========================================================= */
+  var XP_PER_VISIT = 10;
+  var XP_PER_GOAL_MONTH = 30;
+  function xpForLevel(level) {
+    var xp = 0;
+    for (var l = 1; l < level; l++) xp += 50 + (l - 1) * 10;
+    return xp;
+  }
+  function computeGrowth(member) {
+    var totalVisits = 0;
+    var monthCounts = {};
+    Object.keys(state.gymLogs).forEach(function (date) {
+      var ids = state.gymLogs[date];
+      if (ids.indexOf(member.id) === -1) return;
+      totalVisits++;
+      var mk = date.slice(0, 7);
+      monthCounts[mk] = (monthCounts[mk] || 0) + 1;
+    });
+    var goal = member.goal || 8;
+    var goalMonths = 0;
+    Object.keys(monthCounts).forEach(function (mk) { if (monthCounts[mk] >= goal) goalMonths++; });
+    var xp = totalVisits * XP_PER_VISIT + goalMonths * XP_PER_GOAL_MONTH;
+    var level = 1;
+    while (xp >= xpForLevel(level + 1)) level++;
+    var curBase = xpForLevel(level);
+    var nextBase = xpForLevel(level + 1);
+    var titles = [
+      { min: 1, name: '見習いトレーニー' },
+      { min: 3, name: 'ジム常連' },
+      { min: 5, name: '筋トレ好き' },
+      { min: 7, name: '鉄人' },
+      { min: 10, name: 'レジェンド' }
+    ];
+    var title = titles[0].name;
+    titles.forEach(function (t) { if (level >= t.min) title = t.name; });
+    return {
+      totalVisits: totalVisits, goalMonths: goalMonths, xp: xp, level: level, title: title,
+      xpIntoLevel: xp - curBase, xpForNext: nextBase - curBase, xpToNext: nextBase - xp,
+      pctToNext: Math.min(100, Math.round(((xp - curBase) / (nextBase - curBase)) * 100))
+    };
+  }
+
+
+  /* =========================================================
+   * ポイントと着せ替え（ピクセルキャラ）
+   * ---------------------------------------------------------
+   * ポイントはXPと同じく保存せず記録から算出する（earned）。
+   * 使った分だけ member.chara.spent に保存し、残高 = earned - spent。
+   * chara はメンバーオブジェクトの一部として既存の保存・同期
+   * （localStorage / Firebase / 再パブリッシュ）にそのまま乗る。
+   *   - ジム1回 = 20P / 月目標を達成した月 = +50P
+   * キャラ画像は build_parts.py が生成した部位レイヤー
+   * （assets/layers/）を重ねて表示する。
+   * ========================================================= */
+  var POINTS_PER_VISIT = 20;
+  var POINTS_PER_GOAL_MONTH = 50;
+  function computeEarnedPoints(member) {
+    var g = computeGrowth(member);
+    return g.totalVisits * POINTS_PER_VISIT + g.goalMonths * POINTS_PER_GOAL_MONTH;
+  }
+  var HAIR_COLOR_LIST = [
+    { id: 'black', name: '黒', hex: '#2b2320' },
+    { id: 'brown', name: '茶', hex: '#7a4a21' },
+    { id: 'blond', name: '金', hex: '#d9a441' },
+    { id: 'silver', name: '銀', hex: '#c0c4cc' },
+    { id: 'pink', name: 'ピンク', hex: '#e56aa0' },
+    { id: 'blue', name: '青', hex: '#4a7ac2' }
+  ];
+  var CHARA_CATALOG = {
+    hair: {
+      girl: [
+        { id: 'ponytail', name: 'ポニーテール', price: 150 },
+        { id: 'twintail', name: 'ツインテール', price: 150 },
+        { id: 'bob', name: 'ボブ', price: 150 },
+        { id: 'odango', name: 'お団子ツイン', price: 150 },
+        { id: 'longwave', name: 'ロングウェーブ', price: 150 },
+        { id: 'hime', name: '姫カット', price: 150 }
+      ],
+      boy: [
+        { id: 'spiky', name: 'ツンツン', price: 150 },
+        { id: 'mash', name: 'マッシュ', price: 150 },
+        { id: 'clean', name: 'さっぱりショート', price: 150 },
+        { id: 'wolf', name: 'ウルフ', price: 150 }
+      ]
+    },
+    outfit: {
+      girl: [
+        { id: 'hoodie', name: 'カーキパーカー', price: 200 },
+        { id: 'jersey', name: 'ジャージ上下', price: 200 },
+        { id: 'jirai', name: '地雷系', price: 200 },
+        { id: 'ryousan', name: '量産型', price: 200 },
+        { id: 'lolita', name: 'ロリータ系', price: 200 },
+        { id: 'snidel', name: 'スナイデル系', price: 200 },
+        { id: 'subcul', name: 'サブカル系', price: 200 },
+        { id: 'gal', name: 'ギャル系', price: 200 },
+        { id: 'street', name: 'ストリート系', price: 200 },
+        { id: 'korean', name: '韓国アイドル風', price: 200 },
+        { id: 'maid', name: 'メイド', price: 200 },
+        { id: 'sailor', name: 'セーラー服', price: 200 },
+        { id: 'yukata', name: '浴衣', price: 200 },
+        { id: 'pajama', name: 'パジャマ', price: 200 },
+        { id: 'flower', name: '花柄ワンピース', price: 200 },
+        { id: 'overall', name: 'オーバーオール', price: 200 },
+        { id: 'autumn', name: '秋ニット', price: 200 },
+        { id: 'winter', name: '冬ダウン', price: 200 },
+        { id: 'idol', name: 'アイドル衣装', price: 200 },
+        { id: 'witch', name: '魔女（季節）', price: 250 },
+        { id: 'santa', name: 'サンタ（季節）', price: 250 }
+      ],
+      boy: [
+        { id: 'hoodie', name: 'カーキパーカー', price: 200 },
+        { id: 'jersey', name: 'ジャージ上下', price: 200 },
+        { id: 'street', name: 'ストリート系', price: 200 },
+        { id: 'subcul', name: 'サブカル系', price: 200 },
+        { id: 'korean', name: '韓国アイドル風', price: 200 },
+        { id: 'host', name: 'ホスト風', price: 200 },
+        { id: 'overall', name: 'オーバーオール', price: 200 },
+        { id: 'autumn', name: '秋ニット', price: 200 },
+        { id: 'winter', name: '冬ダウン', price: 200 },
+        { id: 'pajama', name: 'パジャマ', price: 200 },
+        { id: 'yukata', name: '浴衣', price: 200 },
+        { id: 'idol', name: 'アイドル衣装', price: 200 },
+        { id: 'wizard', name: '魔法使い（季節）', price: 250 },
+        { id: 'santa', name: 'サンタ（季節）', price: 250 }
+      ]
+    },
+    acc: [
+      { id: 'cap', name: '赤キャップ', price: 100 },
+      { id: 'hachimaki', name: 'ハチマキ', price: 100 },
+      { id: 'glasses', name: '丸メガネ', price: 100 },
+      { id: 'dumbbell', name: 'ダンベル', price: 100 },
+      { id: 'crown', name: '王冠', price: 500 }
+    ]
+  };
+  function catalogList(cat, gender) {
+    if (cat === 'acc') return CHARA_CATALOG.acc;
+    return CHARA_CATALOG[cat][gender] || [];
+  }
+  function catalogItem(cat, gender, itemId) {
+    var list = catalogList(cat, gender);
+    for (var i = 0; i < list.length; i++) if (list[i].id === itemId) return list[i];
+    return null;
+  }
+  function defaultChara() {
+    return { gender: 'girl', hair: 'default', hairColor: 'black', outfit: 'default', acc: null, owned: { hair: [], outfit: [], acc: [] }, spent: 0 };
+  }
+  function getChara(member) {
+    if (!member.chara || typeof member.chara !== 'object') member.chara = defaultChara();
+    var ch = member.chara;
+    var d = defaultChara();
+    Object.keys(d).forEach(function (k) { if (ch[k] === undefined) ch[k] = d[k]; });
+    if (!ch.owned || typeof ch.owned !== 'object') ch.owned = d.owned;
+    ['hair', 'outfit', 'acc'].forEach(function (k) { if (!Array.isArray(ch.owned[k])) ch.owned[k] = []; });
+    if (typeof ch.spent !== 'number' || !isFinite(ch.spent)) ch.spent = 0;
+    return ch;
+  }
+  function pointBalance(member) {
+    return computeEarnedPoints(member) - getChara(member).spent;
+  }
+  function charaLayerUrls(ch) {
+    var urls = ['assets/layers/base_' + ch.gender + '.png'];
+    if (ch.outfit !== 'default') urls.push('assets/layers/outfit_' + ch.gender + '_' + ch.outfit + '.png');
+    if (ch.hair !== 'default' || ch.hairColor !== 'black') urls.push('assets/layers/hair_' + ch.gender + '_' + ch.hair + '_' + ch.hairColor + '.png');
+    if (ch.acc) urls.push('assets/layers/acc_' + ch.acc + '.png');
+    return urls;
+  }
+  function charaImgHtml(member, w) {
+    var ch = getChara(member);
+    var h = Math.round(w * 150 / 112);
+    var imgs = charaLayerUrls(ch).map(function (u) {
+      return '<img src="' + u + '" alt="" draggable="false" style="position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated;">';
+    }).join('');
+    return '<div style="position:relative;width:' + w + 'px;height:' + h + 'px;background:#faf3e6;border-radius:12px;overflow:hidden;flex-shrink:0;">' + imgs + '</div>';
+  }
+
+  /* =========================================================
+   * 育成キャラ（戦闘なし・見た目だけが育つ）
+   * レベルに応じて5段階に姿が変わる。色はメンバーの色を使う。
+   * SVGで描くので画像ファイルは不要。
+   *   Stage1 Lv1-2  ひよっこ（まるっこいだけ）
+   *   Stage2 Lv3-4  ハチマキ＋小さなダンベル
+   *   Stage3 Lv5-6  腕がムキッと＋ダンベル両手
+   *   Stage4 Lv7-9  肩幅アップ＋タンクトップ
+   *   Stage5 Lv10+  王冠＋キラキラ（レジェンド）
+   * ========================================================= */
+  var COLOR_HEX = { blue: '#3b82f6', emerald: '#10b981', amber: '#f59e0b', rose: '#f43f5e', purple: '#a855f7', cyan: '#06b6d4' };
+  function growthStage(level) {
+    if (level >= 10) return { stage: 5, name: 'レジェンドキャラ' };
+    if (level >= 7) return { stage: 4, name: 'マッチョキャラ' };
+    if (level >= 5) return { stage: 3, name: 'ムキッとキャラ' };
+    if (level >= 3) return { stage: 2, name: 'ハチマキキャラ' };
+    return { stage: 1, name: 'ひよっこキャラ' };
+  }
+  function charSvg(member, level, px) {
+    /* ドット絵ちびキャラ：24x24グリッドを四角で描く。
+     * 服とハチマキがメンバーカラー。レベルで段階が変わる。 */
+    var hex = COLOR_HEX[member.colorId] || COLOR_HEX.blue;
+    var st = growthStage(level).stage;
+    var HAIR = '#4b3626', SKIN = '#ffd9b0', EYE = '#26221f', CHEEK = '#ff9e9e',
+        MOUTH = '#c05a3c', WHITE = '#ffffff', PANTS = '#64748b', SHOE = '#334155',
+        DUMB = '#3f4652', GOLD = '#f6b73c';
+    var R = [];
+    function pxr(x, y, w, h, c) { R.push('<rect x="' + x + '" y="' + y + '" width="' + w + '" height="' + h + '" fill="' + c + '"/>'); }
+    function dumbbell(cx, cy, big, gold) {
+      /* 横向きダンベル：両端のプレート＋短い持ち手（幅 big=5 / small=4） */
+      var c = gold ? GOLD : DUMB;
+      if (big) {
+        pxr(cx, cy, 1, 4, c); pxr(cx + 4, cy, 1, 4, c);
+        pxr(cx + 1, cy + 1, 1, 2, c); pxr(cx + 3, cy + 1, 1, 2, c);
+        pxr(cx + 2, cy + 1, 1, 1, c);
+      } else {
+        pxr(cx, cy, 1, 3, c); pxr(cx + 3, cy, 1, 3, c);
+        pxr(cx + 1, cy + 1, 2, 1, c);
+      }
+    }
+    /* 足・脚 */
+    var legW = st >= 4 ? 4 : 3;
+    pxr(12 - legW - 1, 20, legW, 2, PANTS); pxr(13, 20, legW, 2, PANTS);
+    pxr(12 - legW - 1, 22, legW, 1, SHOE); pxr(13, 22, legW, 1, SHOE);
+    pxr(11, 14, 2, 1, SKIN); /* 首 */
+    /* 体（服＝メンバーカラー） */
+    var bx = st === 1 ? 9 : (st >= 4 ? 7 : 8);
+    var bw = st === 1 ? 6 : (st >= 4 ? 10 : 8);
+    var by = st === 1 ? 15 : 14;
+    pxr(bx, by, bw, 20 - by, hex);
+    if (st >= 4) pxr(bx + 3, by + 1, bw - 6, 19 - by, WHITE); /* タンクトップ */
+    if (st >= 5) pxr(bx, 18, bw, 1, GOLD); /* チャンピオンベルト風の帯 */
+    /* 腕とダンベル */
+    if (st === 1) {
+      pxr(bx - 1, by, 1, 2, hex); pxr(bx - 1, by + 2, 1, 2, SKIN);
+      pxr(bx + bw, by, 1, 2, hex); pxr(bx + bw, by + 2, 1, 2, SKIN);
+    } else if (st === 2) {
+      pxr(bx - 1, by, 1, 2, hex); pxr(bx - 1, by + 2, 1, 2, SKIN);
+      pxr(bx + bw, by, 1, 3, hex); pxr(bx + bw, by + 3, 1, 1, SKIN);
+      dumbbell(bx + bw + 2, by + 2, false, false);
+    } else {
+      var big = st >= 4;
+      pxr(bx - 2, by, 2, 3, hex); pxr(bx - 2, by + 3, 2, 1, SKIN);
+      pxr(bx + bw, by, 2, 3, hex); pxr(bx + bw, by + 3, 2, 1, SKIN);
+      dumbbell(big ? bx - 7 : bx - 6, by + 1, big, st >= 5);
+      dumbbell(bx + bw + 2, by + 1, big, st >= 5);
+    }
+    /* 頭：髪→顔→表情 */
+    pxr(7, 3, 10, 1, HAIR);
+    pxr(5, 4, 14, 5, HAIR);
+    pxr(5, 9, 1, 3, HAIR); pxr(18, 9, 1, 3, HAIR);
+    pxr(6, 7, 12, 7, SKIN);
+    pxr(5, 10, 1, 2, SKIN); pxr(18, 10, 1, 2, SKIN);
+    pxr(6, 6, 12, 2, HAIR); /* 前髪 */
+    pxr(6, 8, 2, 1, HAIR); pxr(11, 8, 2, 1, HAIR); pxr(16, 8, 2, 1, HAIR);
+    pxr(8, 10, 2, 2, EYE); pxr(9, 10, 1, 1, WHITE);
+    pxr(14, 10, 2, 2, EYE); pxr(15, 10, 1, 1, WHITE);
+    pxr(6, 12, 2, 1, CHEEK); pxr(16, 12, 2, 1, CHEEK);
+    pxr(11, 12, 2, 1, MOUTH);
+    /* ハチマキ（Stage2以上） */
+    if (st >= 2) {
+      pxr(5, 5, 14, 2, hex);
+      pxr(11, 5, 2, 2, WHITE);
+      pxr(19, 5, 1, 3, hex); pxr(20, 6, 1, 2, hex);
+    }
+    /* 王冠とキラキラ（Stage5） */
+    if (st >= 5) {
+      pxr(8, 1, 8, 2, GOLD);
+      pxr(8, 0, 2, 1, GOLD); pxr(11, 0, 2, 1, GOLD); pxr(14, 0, 2, 1, GOLD);
+      pxr(11, 1, 2, 1, '#ef4444');
+      pxr(1, 2, 1, 3, GOLD); pxr(0, 3, 3, 1, GOLD);
+      pxr(22, 8, 1, 3, GOLD); pxr(21, 9, 3, 1, GOLD);
+    }
+    return '<svg width="' + px + '" height="' + px + '" viewBox="0 0 24 24" shape-rendering="crispEdges" aria-hidden="true" style="width:' + px + 'px;height:' + px + 'px;flex-shrink:0;">' + R.join('') + '</svg>';
+  }
+
   function computeStats() {
     var monthPrefix = monthKey(state.viewYear, state.viewMonth);
     var monthlyCounts = {};
@@ -732,6 +1016,23 @@
       var avgHtml = avgInfo.value === null
         ? '<p class="text-xs text-slate-400 font-medium mt-0.5 whitespace-nowrap">今月から記録開始</p>'
         : '<p class="text-lg font-black ' + c.text + ' whitespace-nowrap">' + fmt1(avgInfo.value) + ' <span class="text-xs font-normal text-slate-500">回/月</span></p>';
+      var g = computeGrowth(mem);
+      var stageInfo = growthStage(g.level);
+      var growthHtml =
+        '<div class="pt-1 flex items-start gap-3">' +
+        '<div class="rounded-2xl ' + c.lightBg + ' border ' + c.border + ' p-1.5 flex flex-col items-center shrink-0">' + charaImgHtml(mem, 84) + '<span class="text-[9px] font-bold ' + c.text + ' whitespace-nowrap pb-0.5">' + stageInfo.name + '</span>' +
+        (state.readOnly ? '' : '<button data-action="open-shop" data-member="' + mem.id + '" class="mt-1 px-2 py-1 rounded-lg bg-white border border-slate-200 text-[10px] font-bold text-slate-600 hover:border-slate-300 transition whitespace-nowrap">着せ替え・ショップ</button>') + '</div>' +
+        '<div class="flex-1 space-y-1.5 min-w-0">' +
+        '<div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">' +
+        '<span class="whitespace-nowrap text-[10px] font-black text-white bg-violet-500 px-1.5 py-0.5 rounded-full">Lv.' + g.level + '</span>' +
+        '<span class="whitespace-nowrap text-xs font-bold text-violet-700">' + g.title + '</span>' +
+        '<span class="whitespace-nowrap text-xs text-slate-500">' + g.xp + ' XP</span>' +
+        '<span class="whitespace-nowrap text-[10px] font-black text-white bg-amber-500 px-1.5 py-0.5 rounded-full">' + pointBalance(mem) + ' P</span>' +
+        '<span class="whitespace-nowrap text-[11px] text-slate-400">通算 ' + g.totalVisits + ' 回' + (g.goalMonths ? ' ・ 目標達成 ' + g.goalMonths + ' ヶ月' : '') + '</span>' +
+        '<span class="whitespace-nowrap text-[11px] font-semibold text-violet-600">あと ' + g.xpToNext + ' XP で Lv.' + (g.level + 1) + '</span>' +
+        '</div>' +
+        '<div class="w-full bg-violet-100 rounded-full h-1.5 overflow-hidden"><div class="h-full rounded-full transition-all duration-500 bg-violet-500" style="width:' + g.pctToNext + '%"></div></div>' +
+        '</div></div>';
       return '' +
         '<div class="py-4 space-y-2.5">' +
         '<div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">' +
@@ -751,6 +1052,7 @@
         '</div>' +
         '</div>' +
         '<div class="w-full bg-slate-100 rounded-full h-2 overflow-hidden"><div class="h-full rounded-full transition-all duration-500 ' + c.bg + '" style="width:' + pctBar + '%"></div></div>' +
+        growthHtml +
         '</div>';
     }).join('') : '<p class="text-center text-sm text-slate-500 py-8">メンバーがいません。「家族メンバー」タブから追加してください。</p>';
 
@@ -762,7 +1064,7 @@
       '<div class="bg-white rounded-2xl p-6 shadow-sm border border-slate-200">' +
       '<div class="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 gap-2">' +
       '<div><h3 class="font-bold text-slate-900 text-lg flex items-center space-x-2">' + icon('award', 'w-5 h-5 text-amber-500') + '<span>メンバー別 ジム利用状況・月平均</span></h3>' +
-      '<p class="text-xs text-slate-500">月平均は各メンバーが記録を開始してから完了した月のみで算出しています（当月・記録0の月も含みます）</p></div>' +
+      '<p class="text-xs text-slate-500">月平均は各メンバーが記録を開始してから完了した月のみで算出しています（当月・記録0の月も含みます）</p><p class="text-xs text-violet-600 font-semibold mt-1">育成：ジム1回 = 10 XP ／ 月目標を達成した月 = +30 XP。XPが貯まるとレベルと称号が上がります（過去の記録分も反映済み）</p><p class="text-xs text-amber-600 font-semibold mt-1">ポイント：ジム1回 = 20P ／ 月目標を達成した月 = +50P。貯めたポイントは「着せ替え・ショップ」で髪型・服・アクセサリーと交換できます（髪色は髪型を持っていれば無料で変更できます）</p></div>' +
       '</div>' +
       rows +
       '</div>' +
@@ -825,7 +1127,7 @@
         '<div class="p-4 rounded-xl border border-slate-200 flex items-center justify-between hover:border-slate-300 transition">' +
         '<div class="flex items-center space-x-3">' +
         '<div class="w-10 h-10 rounded-full flex items-center justify-center font-bold text-white text-sm ' + c.bg + '">' + escapeHtml(mem.name.charAt(0)) + '</div>' +
-        '<div><h4 class="font-bold text-slate-800">' + escapeHtml(mem.name) + '</h4><p class="text-xs text-slate-500">目標: 月 ' + mem.goal + ' 回 • 今月: ' + count + ' 回</p></div>' +
+        '<div><h4 class="font-bold text-slate-800">' + escapeHtml(mem.name) + '</h4><p class="text-xs text-slate-500">目標: 月 ' + mem.goal + ' 回 • 今月: ' + count + ' 回</p><p class="text-xs font-bold text-violet-600 mt-0.5">Lv.' + computeGrowth(mem).level + ' ' + computeGrowth(mem).title + ' ・ ' + computeGrowth(mem).xp + ' XP ・ ' + growthStage(computeGrowth(mem).level).name + '</p></div>' +
         '</div>' +
         (state.readOnly ? '' :
         '<div class="flex items-center">' +
@@ -843,6 +1145,73 @@
 
   function renderMembersTab() {
     return '<div class="space-y-6">' + renderStorageBanner() + renderAddMemberForm() + renderRoster() + '</div>';
+  }
+
+  /* ショップ／着せ替えモーダル。既存の編集モーダルと同じ様式
+   * （白カード・角丸・backdrop blur）で、見た目を既存UIにそろえる。 */
+  function renderShopModal() {
+    if (!state.shopMemberId) return '';
+    var mem = state.members.filter(function (m) { return m.id === state.shopMemberId; })[0];
+    if (!mem) return '';
+    var ch = getChara(mem);
+    var balance = pointBalance(mem);
+    var blocked = state.readOnly;
+
+    function genderBtn(g, label) {
+      var active = ch.gender === g;
+      return '<button data-action="shop-gender" data-gender="' + g + '" class="flex-1 px-3 py-1.5 rounded-lg text-xs font-semibold transition ' +
+        (active ? 'bg-white text-emerald-600 shadow-sm' : 'text-slate-600 hover:text-slate-900') + '">' + label + '</button>';
+    }
+    function itemBtn(cat, item) {
+      var owned = item.id === 'default' || ch.owned[cat].indexOf(item.id) !== -1;
+      var equipped = (cat === 'acc' ? ch.acc : ch[cat]) === item.id || (cat === 'acc' && item.id === 'none' && !ch.acc);
+      var label = item.name + (owned ? '' : '（' + item.price + 'P）');
+      var cls, action, disabled = '';
+      if (equipped) { cls = 'border-emerald-500 bg-emerald-50 text-emerald-700'; action = ''; }
+      else if (owned) { cls = 'border-slate-200 bg-white text-slate-700 hover:border-slate-300'; action = 'shop-equip'; }
+      else { cls = 'border-amber-200 bg-amber-50 text-amber-700 hover:border-amber-300'; action = 'shop-buy'; if (blocked || balance < item.price) { cls = 'border-slate-200 bg-slate-50 text-slate-400'; disabled = ' disabled'; } }
+      if (blocked && action) { disabled = ' disabled'; }
+      return '<button ' + (action ? 'data-action="' + action + '" data-cat="' + cat + '" data-item="' + item.id + '"' : '') + disabled + ' class="px-2.5 py-1.5 rounded-xl border-2 text-xs font-semibold transition text-left ' + cls + '">' +
+        label + (equipped ? ' <span class="text-[10px] font-black">着用中</span>' : owned ? '' : '') + '</button>';
+    }
+    function section(cat, title, withDefault) {
+      var items = catalogList(cat, ch.gender).slice();
+      if (withDefault) items.unshift({ id: 'default', name: cat === 'hair' ? 'デフォルトの髪型' : 'デフォルトの服', price: 0 });
+      if (cat === 'acc') items.unshift({ id: 'none', name: 'なし', price: 0 });
+      var btns = items.map(function (it) { return itemBtn(cat, it); }).join('');
+      return '<div class="mt-4"><h4 class="text-xs font-bold text-slate-800 mb-1.5">' + title + '</h4>' +
+        '<div class="flex flex-wrap gap-1.5">' + btns + '</div></div>';
+    }
+    var colorBtns = HAIR_COLOR_LIST.map(function (col) {
+      var isSel = ch.hairColor === col.id;
+      var cls = 'w-7 h-7 rounded-full transition transform ' + (isSel ? 'ring-2 ring-offset-2 ring-emerald-600 scale-110 shadow-sm' : 'opacity-60 hover:opacity-90');
+      return '<button type="button" data-action="shop-color" data-color="' + col.id + '" aria-pressed="' + isSel + '" aria-label="' + col.name + '" class="' + cls + '" style="background:' + col.hex + '"' + (blocked ? ' disabled' : '') + '></button>';
+    }).join('');
+    var colorName = '黒';
+    HAIR_COLOR_LIST.forEach(function (col) { if (col.id === ch.hairColor) colorName = col.name; });
+
+    return '' +
+      '<div class="fixed inset-0 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-5 z-50" data-action="close-shop">' +
+      '<div class="bg-white rounded-2xl p-6 shadow-xl w-full max-w-md border border-slate-200 max-h-[90vh] overflow-y-auto" data-action="noop" role="dialog" aria-modal="true" aria-labelledby="shop-modal-title">' +
+      '<div class="flex items-center justify-between mb-4"><h3 id="shop-modal-title" class="text-base font-bold text-slate-800">' + escapeHtml(mem.name) + ' の着せ替え・ショップ</h3>' +
+      '<button data-action="close-shop" class="p-1.5 rounded-lg hover:bg-slate-100 text-slate-400" aria-label="閉じる">' + icon('x', 'w-4 h-4') + '</button></div>' +
+      '<div class="flex items-start gap-4">' +
+      charaImgHtml(mem, 112) +
+      '<div class="flex-1 min-w-0">' +
+      '<p class="text-xs text-slate-500 font-medium">所持ポイント</p>' +
+      '<p class="text-2xl font-black text-slate-900">' + balance + ' <span class="text-sm font-normal text-slate-500">P</span></p>' +
+      '<p class="text-[11px] text-slate-400 mt-1">獲得合計 ' + computeEarnedPoints(mem) + 'P（ジム1回20P・目標達成月+50P）</p>' +
+      '<div class="flex bg-slate-100 p-1 rounded-xl mt-3">' + genderBtn('girl', '女の子') + genderBtn('boy', '男の子') + '</div>' +
+      '</div></div>' +
+      section('hair', '髪型（買うと髪色は無料で変更できます）', true) +
+      '<div class="mt-3"><h4 class="text-xs font-bold text-slate-800 mb-1.5">髪色</h4>' +
+      '<div class="flex items-center space-x-2 pt-1">' + colorBtns + '</div>' +
+      '<p class="text-[11px] font-semibold text-slate-500 mt-1.5">' + colorName + '</p></div>' +
+      section('outfit', '服', true) +
+      section('acc', 'アクセサリー', false) +
+      '<div class="flex justify-end mt-5"><button data-action="close-shop" class="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-semibold transition">閉じる</button></div>' +
+      '</div>' +
+      '</div>';
   }
 
   function renderEditModal() {
@@ -896,7 +1265,7 @@
       renderHeader() +
       '<main class="max-w-4xl w-full mx-auto px-4 py-3 sm:py-6 flex-1" role="tabpanel">' + main + '</main>' +
       '</div>' +
-      renderEditModal() + renderDeleteModal();
+      renderEditModal() + renderDeleteModal() + renderShopModal();
     if (state.focusTarget) {
       var el = document.getElementById(state.focusTarget);
       if (el) el.focus();
@@ -955,10 +1324,21 @@
   /* =========================================================
    * アクション
    * ========================================================= */
+  function showLevelUpToast(level, title) {
+    var wrap = document.createElement('div');
+    wrap.className = 'toast-wrap';
+    wrap.innerHTML = '<div class="flex items-center space-x-2 bg-violet-600 text-white text-sm font-bold px-4 py-2.5 rounded-full shadow-xl">' +
+      icon('award', 'w-4 h-4 text-amber-300') + '<span>レベルアップ！ Lv.' + level + ' ' + escapeHtml(title) + '</span></div>';
+    document.body.appendChild(wrap);
+    requestAnimationFrame(function () { wrap.classList.add('show'); });
+    setTimeout(function () { wrap.remove(); }, 1900);
+  }
   function toggleAttendance(dateStr, memberId) {
     if (dateStr > TODAY_KEY || state.readOnly) return;
     var list = state.gymLogs[dateStr] || [];
     var has = list.indexOf(memberId) !== -1;
+    var memBefore = state.members.filter(function (x) { return x.id === memberId; })[0];
+    var beforeLevel = (!has && memBefore) ? computeGrowth(memBefore).level : null;
     var next = has ? list.filter(function (id) { return id !== memberId; }) : list.concat([memberId]);
     if (next.length) state.gymLogs[dateStr] = next; else delete state.gymLogs[dateStr];
     syncState();
@@ -967,6 +1347,11 @@
     if (!has && dateStr === TODAY_KEY) {
       var streak = computeStreak(memberId);
       if (streak >= 2) celebrateStreak(streak);
+      var memAfter = state.members.filter(function (x) { return x.id === memberId; })[0];
+      if (memAfter && beforeLevel !== null) {
+        var gAfter = computeGrowth(memAfter);
+        if (gAfter.level > beforeLevel) { spawnConfetti(); showLevelUpToast(gAfter.level, gAfter.title); }
+      }
     }
   }
   function togglePlanned(dateStr, memberId) {
@@ -1030,6 +1415,47 @@
     'dismiss-banner': function () { state.bannerDismissed = true; render(); },
     'dismiss-readonly-notice': function () { state.readOnlyNoticeDismissed = true; render(); },
     'dismiss-sync-error': function () { state.syncErrorNotice = false; render(); },
+    'open-shop': function (el) { state.shopMemberId = el.dataset.member; render(); },
+    'close-shop': function () { state.shopMemberId = null; render(); },
+    'shop-gender': function (el) {
+      var m = state.members.filter(function (x) { return x.id === state.shopMemberId; })[0];
+      if (!m || state.readOnly) return;
+      var ch = getChara(m);
+      if (ch.gender === el.dataset.gender) return;
+      ch.gender = el.dataset.gender;
+      /* 性別が変わると前の性別用の髪型・服は使えないのでデフォルトに戻す（所持は保持） */
+      if (!catalogItem('hair', ch.gender, ch.hair)) ch.hair = 'default';
+      if (!catalogItem('outfit', ch.gender, ch.outfit)) ch.outfit = 'default';
+      syncState(); render();
+    },
+    'shop-buy': function (el) {
+      var m = state.members.filter(function (x) { return x.id === state.shopMemberId; })[0];
+      if (!m || state.readOnly) return;
+      var ch = getChara(m);
+      var cat = el.dataset.cat, itemId = el.dataset.item;
+      var item = catalogItem(cat, ch.gender, itemId);
+      if (!item || ch.owned[cat].indexOf(itemId) !== -1) return;
+      if (pointBalance(m) < item.price) return;
+      ch.owned[cat].push(itemId);
+      ch.spent += item.price;
+      if (cat === 'acc') ch.acc = itemId; else ch[cat] = itemId;
+      syncState(); render();
+    },
+    'shop-equip': function (el) {
+      var m = state.members.filter(function (x) { return x.id === state.shopMemberId; })[0];
+      if (!m || state.readOnly) return;
+      var ch = getChara(m);
+      var cat = el.dataset.cat, itemId = el.dataset.item;
+      if (cat === 'acc') ch.acc = (itemId === 'none' ? null : itemId);
+      else ch[cat] = itemId;
+      syncState(); render();
+    },
+    'shop-color': function (el) {
+      var m = state.members.filter(function (x) { return x.id === state.shopMemberId; })[0];
+      if (!m || state.readOnly) return;
+      getChara(m).hairColor = el.dataset.color;
+      syncState(); render();
+    },
     'noop': function () {}
   };
 
@@ -1088,7 +1514,8 @@
   });
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape') return;
-    if (state.editing) { state.editing = null; render(); }
+    if (state.shopMemberId) { state.shopMemberId = null; render(); }
+    else if (state.editing) { state.editing = null; render(); }
     else if (state.pendingDeleteId) { state.pendingDeleteId = null; render(); }
   });
 
